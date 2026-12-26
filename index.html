@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雑誌記事索引ブラウザ検索</title>
+<style>
+  body { font-family: sans-serif; margin: 1.5em; line-height: 1.5; }
+  h1 { font-size: 1.3em; }
+  fieldset { max-width: 46em; margin-bottom: 1em; }
+  label { display: inline-block; margin-right: .8em; }
+  input[type="text"], input[type="url"] { padding: .35em; font-size: 1em; }
+  #data_url { width: 32em; max-width: 90%; }
+  .grid { display: grid; grid-template-columns: auto 1fr;
+          gap: .4em .8em; align-items: center; max-width: 40em; }
+  .range input { width: 7em; }
+  button { padding: .45em 1.2em; font-size: 1em; }
+  #status { color: #555; margin: 1em 0; }
+  .wrap { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: .92em; }
+  th, td { border-bottom: 1px solid #ccc; padding: .3em .5em;
+           text-align: left; vertical-align: top; white-space: nowrap; }
+  td { white-space: normal; min-width: 6em; }
+  .note { color: #555; font-size: .9em; max-width: 60em; }
+</style>
+</head>
+<body>
+<h1>雑誌記事索引ブラウザ検索</h1>
+<p class="note">
+  国立国会図書館「雑誌記事索引」15,618,570件を、ブラウザ内の
+  DuckDB-Wasm で直接検索します。データは Hugging Face 上の Parquet
+  ファイルから必要なバイト範囲だけを読みます。タイトル・著者・雑誌名の
+  日本語部分一致と、発行年の範囲指定を組み合わせられます。
+  ローカルファイルを指定した場合はブラウザの外に送信されません。
+</p>
+
+<fieldset>
+  <legend>データ</legend>
+  <p>
+    <input id="data_url" type="url"
+           placeholder="https://…/data.parquet">
+    <button id="load_url" disabled>URLを読み込む</button>
+  </p>
+  <p>
+    <input id="data_file" type="file" accept=".parquet">
+    <button id="load_file" disabled>ローカルファイルを読み込む</button>
+  </p>
+</fieldset>
+
+<fieldset id="columns_box" hidden>
+  <legend>検索に使う列（テキストは最大5つ）</legend>
+  <div id="column_picker"></div>
+</fieldset>
+
+<form id="search" hidden>
+  <div class="grid" id="fields"></div>
+  <p><button type="submit" id="go">検索</button></p>
+</form>
+
+<p id="status">DuckDB-Wasm を初期化中…</p>
+<div class="wrap"><table id="results" hidden></table></div>
+
+<p class="note">
+  出典：国立国会図書館「雑誌記事索引」データ（
+  <a href="https://huggingface.co/datasets/asamiKA/zassaku">asamiKA/zassaku</a>
+  として配布）。抽出・列選択・並び替え等の加工は asamiKA によるものです。
+  月次スナップショット時点のデータのため、最新の収録状況は NDLサーチで
+  確認してください。
+</p>
+
+<script type="module">
+import * as duckdb from
+  "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm/+esm";
+
+const LIMIT = 100;
+const MAX_TEXT_FIELDS = 5;
+const VFS_NAME = "data.parquet";
+const DEFAULT_DATA_URL =
+  "https://huggingface.co/datasets/asamiKA/zassaku/resolve/main/zassaku.parquet";
+const status = document.getElementById("status");
+let db = null, conn = null, columns = [];
+
+const NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|FLOAT|DOUBLE|DECIMAL)/;
+const TEMPORAL = /^(DATE|TIME|TIMESTAMP)/;
+const TEXTUAL = /^(VARCHAR|TEXT|STRING|CHAR)/;
+
+async function init() {
+  const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+  const workerUrl = URL.createObjectURL(new Blob(
+    [`importScripts("${bundle.mainWorker}");`],
+    { type: "text/javascript" }));
+  const worker = new Worker(workerUrl);
+  db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+  URL.revokeObjectURL(workerUrl);
+  conn = await db.connect();
+  document.getElementById("load_url").disabled = false;
+  document.getElementById("load_file").disabled = false;
+  status.textContent = "準備完了。データファイルを指定してください。";
+  // ?data=URL があればそれを、なければ既定の全件データを自動で読み込む
+  const preset = new URLSearchParams(location.search).get("data");
+  document.getElementById("data_url").value = preset
+    ? new URL(preset, location.href).href
+    : DEFAULT_DATA_URL;
+  await loadUrl();
+}
+
+async function loadUrl() {
+  const url = document.getElementById("data_url").value.trim();
+  if (!url) return;
+  status.textContent = "読み込み中…";
+  try {
+    await db.registerFileURL(VFS_NAME, url,
+      duckdb.DuckDBDataProtocol.HTTP, false);
+    await afterLoad(url);
+  } catch (e) { status.textContent = "エラー: " + e.message; }
+}
+
+async function loadFile() {
+  const file = document.getElementById("data_file").files[0];
+  if (!file) return;
+  status.textContent = "読み込み中…";
+  try {
+    await db.registerFileHandle(VFS_NAME, file,
+      duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
+    await afterLoad(file.name);
+  } catch (e) { status.textContent = "エラー: " + e.message; }
+}
+
+async function afterLoad(label) {
+  const t0 = performance.now();
+  const desc = (await conn.query(
+    `DESCRIBE SELECT * FROM '${VFS_NAME}'`)).toArray();
+  columns = desc.map(r => ({
+    name: r.column_name, type: String(r.column_type).toUpperCase(),
+  }));
+  const count = (await conn.query(
+    `SELECT count(*) AS c FROM '${VFS_NAME}'`)).toArray();
+  const ms = Math.round(performance.now() - t0);
+  status.textContent =
+    `${label}: ${Number(count[0].c).toLocaleString()} 件、` +
+    `${columns.length} 列（${ms} ms）`;
+  buildPicker();
+}
+
+function kind(col) {
+  if (TEXTUAL.test(col.type)) return "text";
+  if (NUMERIC.test(col.type)) return "number";
+  if (TEMPORAL.test(col.type)) return "date";
+  return "other";
+}
+
+function buildPicker() {
+  const box = document.getElementById("columns_box");
+  const picker = document.getElementById("column_picker");
+  picker.innerHTML = "";
+  // 既定の選択: よくある名前を優先し、なければ先頭のテキスト列
+  const preferred = ["title", "authors", "journal", "name", "text"];
+  let textChosen = 0;
+  for (const col of columns) {
+    const k = kind(col);
+    if (k === "other") continue;
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.dataset.column = col.name;
+    cb.dataset.kind = k;
+    if (k === "text") {
+      cb.checked = preferred.includes(col.name) && textChosen < 3;
+      if (cb.checked) textChosen++;
+    } else {
+      cb.checked = ["year"].includes(col.name);
+    }
+    cb.addEventListener("change", () => { enforceTextLimit(); buildFields(); });
+    label.append(cb, ` ${col.name} (${col.type})`);
+    picker.append(label);
+  }
+  if (textChosen === 0) {
+    // 優先名がなければ先頭のテキスト列を1つ選ぶ
+    const first = picker.querySelector('input[data-kind="text"]');
+    if (first) first.checked = true;
+  }
+  box.hidden = false;
+  buildFields();
+}
+
+function enforceTextLimit() {
+  const checked = [...document.querySelectorAll(
+    '#column_picker input[data-kind="text"]:checked')];
+  const unchecked = [...document.querySelectorAll(
+    '#column_picker input[data-kind="text"]:not(:checked)')];
+  const full = checked.length >= MAX_TEXT_FIELDS;
+  for (const cb of unchecked) cb.disabled = full;
+}
+
+function selectedColumns() {
+  return [...document.querySelectorAll("#column_picker input:checked")]
+    .map(cb => ({ name: cb.dataset.column, kind: cb.dataset.kind }));
+}
+
+function buildFields() {
+  const fields = document.getElementById("fields");
+  fields.innerHTML = "";
+  for (const col of selectedColumns()) {
+    const label = document.createElement("label");
+    label.textContent = col.name;
+    fields.append(label);
+    if (col.kind === "text") {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.dataset.column = col.name;
+      input.dataset.kind = "text";
+      input.placeholder = "部分一致（スペース区切りでAND）";
+      fields.append(input);
+    } else {
+      const span = document.createElement("span");
+      span.className = "range";
+      const from = document.createElement("input");
+      const to = document.createElement("input");
+      from.type = to.type = col.kind === "date" ? "date" : "number";
+      from.dataset.column = to.dataset.column = col.name;
+      from.dataset.kind = to.dataset.kind = col.kind;
+      from.dataset.bound = "from";
+      to.dataset.bound = "to";
+      span.append(from, " 〜 ", to);
+      fields.append(span);
+    }
+  }
+  document.getElementById("search").hidden = fields.children.length === 0;
+}
+
+function quoteIdent(name) { return '"' + name.replace(/"/g, '""') + '"'; }
+
+function likePattern(word) {
+  const escaped = word.replace(/[%_\\]/g, "\\$&").replace(/'/g, "''");
+  return `'%${escaped}%' ESCAPE '\\'`;
+}
+
+function buildWhere() {
+  const conds = [];
+  for (const input of document.querySelectorAll("#fields input")) {
+    const value = input.value.trim();
+    if (!value) continue;
+    const col = quoteIdent(input.dataset.column);
+    if (input.dataset.kind === "text") {
+      for (const word of value.split(/\s+/).filter(Boolean))
+        conds.push(`${col} LIKE ${likePattern(word)}`);
+    } else if (input.dataset.kind === "number") {
+      if (/^-?\d+(\.\d+)?$/.test(value))
+        conds.push(`${col} ${input.dataset.bound === "from" ? ">=" : "<="} ${Number(value)}`);
+    } else if (input.dataset.kind === "date") {
+      conds.push(`${col} ${input.dataset.bound === "from" ? ">=" : "<="} DATE '${value}'`);
+    }
+  }
+  return conds.length ? "WHERE " + conds.join(" AND ") : "";
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;",
+            '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function search(event) {
+  event.preventDefault();
+  const go = document.getElementById("go");
+  go.disabled = true;
+  status.textContent = "検索中…";
+  const where = buildWhere();
+  const t0 = performance.now();
+  try {
+    const total = Number((await conn.query(
+      `SELECT count(*) AS c FROM '${VFS_NAME}' ${where}`)).toArray()[0].c);
+    const rows = (await conn.query(
+      `SELECT * FROM '${VFS_NAME}' ${where} LIMIT ${LIMIT}`)).toArray();
+    const ms = Math.round(performance.now() - t0);
+    status.textContent =
+      `${total.toLocaleString()} 件（${ms} ms）` +
+      (total > LIMIT ? `、先頭 ${LIMIT} 件を表示` : "");
+    const table = document.getElementById("results");
+    const head = "<thead><tr>" +
+      columns.map(c => `<th>${esc(c.name)}</th>`).join("") + "</tr></thead>";
+    const body = "<tbody>" + rows.map(r => "<tr>" +
+      columns.map(c => `<td>${esc(r[c.name])}</td>`).join("") +
+      "</tr>").join("") + "</tbody>";
+    table.innerHTML = head + body;
+    table.hidden = rows.length === 0;
+  } catch (e) {
+    status.textContent = "エラー: " + e.message;
+  } finally { go.disabled = false; }
+}
+
+document.getElementById("load_url").addEventListener("click", loadUrl);
+document.getElementById("load_file").addEventListener("click", loadFile);
+document.getElementById("search").addEventListener("submit", search);
+init().catch(e => { status.textContent = "初期化エラー: " + e.message; });
+</script>
+</body>
+</html>
