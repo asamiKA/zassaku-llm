@@ -7,7 +7,7 @@ Hugging Face Datasetsで公開したデータセット [`asamiKA/zassaku`](https
 
 ブラウザ操作が許されたエージェントAIは、このページを開いて検索フォームを操作すればよい。
 
-DuckDB-Wasm を用いて、Huggin Face Datasets へHTTP Range リクエストを行う。
+DuckDB-Wasm を用いて、Hugging Face Datasets へHTTP Range リクエストを行う。
 
 タイトル・著者・雑誌名の日本語部分一致（スペース区切りAND）と発行年の範囲指定を、列指定フォームで組み合わせられる。
 
