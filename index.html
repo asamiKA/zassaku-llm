@@ -69,22 +69,98 @@
 </p>
 
 <script type="module">
-import * as duckdb from
-  "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm/+esm";
-
 const LIMIT = 100;
 const MAX_TEXT_FIELDS = 5;
 const VFS_NAME = "data.parquet";
 const DEFAULT_DATA_URL =
   "https://huggingface.co/datasets/asamiKA/zassaku/resolve/main/zassaku.parquet";
 const status = document.getElementById("status");
-let db = null, conn = null, columns = [];
+let db = null, conn = null, columns = [], duckdb = null;
 
 const NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|FLOAT|DOUBLE|DECIMAL)/;
 const TEMPORAL = /^(DATE|TIME|TIMESTAMP)/;
 const TEXTUAL = /^(VARCHAR|TEXT|STRING|CHAR)/;
 
+// OPFS にファイル全体を1回だけダウンロードして保存し、以後はローカルから読む。
+async function cachedFile(url) {
+  const root = await navigator.storage.getDirectory();
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+  const name = "pq-" + [...new Uint8Array(hash)]
+    .map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+  let remote = null;
+  try {
+    const h = await fetch(url, { method: "HEAD" });
+    remote = Number(h.headers.get("content-length")) || null;
+  } catch { /* オフライン時はキャッシュをそのまま使う */ }
+  try {
+    const file = await (await root.getFileHandle(name)).getFile();
+    if (file.size > 0 && (remote === null || file.size === remote)) return file;
+  } catch { /* 未キャッシュ */ }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const total = Number(res.headers.get("content-length")) || 0;
+  const fh = await root.getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  try {
+    let got = 0;
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      await w.write(value);
+      got += value.length;
+      status.textContent = "ダウンロード中… " + (got / 1048576).toFixed(0) +
+        (total ? " / " + (total / 1048576).toFixed(0) : "") + " MB（初回のみ）";
+    }
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => {});
+    await root.removeEntry(name).catch(() => {});
+    throw e;
+  }
+  return fh.getFile();
+}
+
+async function loadUrl() {
+  const url = document.getElementById("data_url").value.trim();
+  if (!url) return;
+  status.textContent = "読み込み中…";
+  try {
+    let file = null;
+    if (navigator.storage?.getDirectory) {
+      try {
+        file = prefetch?.url === url ? await prefetch.promise : await cachedFile(url);
+      }
+      catch (e) { console.warn("キャッシュ不可、HTTP range にフォールバック:", e); }
+    }
+    if (file) {
+      await db.registerFileHandle(VFS_NAME, file,
+        duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
+    } else {
+      await db.registerFileURL(VFS_NAME, url,
+        duckdb.DuckDBDataProtocol.HTTP, false);
+    }
+    await afterLoad(url);
+  } catch (e) { status.textContent = "エラー: " + e.message; }
+}
+
+// parquet のダウンロードを DuckDB の読み込み・初期化と並列で開始する
+const initialUrl = (() => {
+  const preset = new URLSearchParams(location.search).get("data");
+  return preset ? new URL(preset, location.href).href : DEFAULT_DATA_URL;
+})();
+let prefetch = null;
+function startPrefetch() {
+  if (!navigator.storage?.getDirectory) return;
+  const promise = cachedFile(initialUrl);
+  promise.catch(() => {});
+  prefetch = { url: initialUrl, promise };
+}
+
 async function init() {
+  document.getElementById("data_url").value = initialUrl;
+  startPrefetch();
+  duckdb = await import("https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm/+esm");
   const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
   const workerUrl = URL.createObjectURL(new Blob(
     [`importScripts("${bundle.mainWorker}");`],
@@ -96,24 +172,7 @@ async function init() {
   conn = await db.connect();
   document.getElementById("load_url").disabled = false;
   document.getElementById("load_file").disabled = false;
-  status.textContent = "準備完了。データファイルを指定してください。";
-  // ?data=URL があればそれを、なければ既定の全件データを自動で読み込む
-  const preset = new URLSearchParams(location.search).get("data");
-  document.getElementById("data_url").value = preset
-    ? new URL(preset, location.href).href
-    : DEFAULT_DATA_URL;
   await loadUrl();
-}
-
-async function loadUrl() {
-  const url = document.getElementById("data_url").value.trim();
-  if (!url) return;
-  status.textContent = "読み込み中…";
-  try {
-    await db.registerFileURL(VFS_NAME, url,
-      duckdb.DuckDBDataProtocol.HTTP, false);
-    await afterLoad(url);
-  } catch (e) { status.textContent = "エラー: " + e.message; }
 }
 
 async function loadFile() {
