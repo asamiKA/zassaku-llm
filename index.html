@@ -72,6 +72,7 @@
 const LIMIT = 100;
 const MAX_TEXT_FIELDS = 5;
 const VFS_NAME = "data.parquet";
+let src = VFS_NAME;
 const DEFAULT_DATA_URL =
   "https://huggingface.co/datasets/asamiKA/zassaku/resolve/main/zassaku.parquet";
 const status = document.getElementById("status");
@@ -94,7 +95,8 @@ async function cachedFile(url) {
   } catch { /* オフライン時はキャッシュをそのまま使う */ }
   try {
     const file = await (await root.getFileHandle(name)).getFile();
-    if (file.size > 0 && (remote === null || file.size === remote)) return file;
+    if (file.size > 0 && (remote === null || file.size === remote))
+      return Object.assign(file, { opfsName: name });
   } catch { /* 未キャッシュ */ }
   const res = await fetch(url);
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -118,7 +120,7 @@ async function cachedFile(url) {
     await root.removeEntry(name).catch(() => {});
     throw e;
   }
-  return fh.getFile();
+  return Object.assign(await fh.getFile(), { opfsName: name });
 }
 
 async function loadUrl() {
@@ -134,9 +136,18 @@ async function loadUrl() {
       catch (e) { console.warn("キャッシュ不可、HTTP range にフォールバック:", e); }
     }
     if (file) {
+      // ワーカー内の同期アクセスハンドル経由（File の非同期読みより大幅に速い）を優先
+      try {
+        src = "opfs://" + file.opfsName;
+        await db.registerOPFSFileName(src);
+        await afterLoad(url);
+        return;
+      } catch (e) { console.warn("OPFS 直接読みに失敗、File 経由にフォールバック:", e); }
+      src = VFS_NAME;
       await db.registerFileHandle(VFS_NAME, file,
         duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
     } else {
+      src = VFS_NAME;
       await db.registerFileURL(VFS_NAME, url,
         duckdb.DuckDBDataProtocol.HTTP, false);
     }
@@ -189,12 +200,12 @@ async function loadFile() {
 async function afterLoad(label) {
   const t0 = performance.now();
   const desc = (await conn.query(
-    `DESCRIBE SELECT * FROM '${VFS_NAME}'`)).toArray();
+    `DESCRIBE SELECT * FROM '${src}'`)).toArray();
   columns = desc.map(r => ({
     name: r.column_name, type: String(r.column_type).toUpperCase(),
   }));
   const count = (await conn.query(
-    `SELECT count(*) AS c FROM '${VFS_NAME}'`)).toArray();
+    `SELECT count(*) AS c FROM '${src}'`)).toArray();
   const ms = Math.round(performance.now() - t0);
   status.textContent =
     `${label}: ${Number(count[0].c).toLocaleString()} 件、` +
@@ -329,9 +340,9 @@ async function search(event) {
   const t0 = performance.now();
   try {
     const total = Number((await conn.query(
-      `SELECT count(*) AS c FROM '${VFS_NAME}' ${where}`)).toArray()[0].c);
+      `SELECT count(*) AS c FROM '${src}' ${where}`)).toArray()[0].c);
     const rows = (await conn.query(
-      `SELECT * FROM '${VFS_NAME}' ${where} LIMIT ${LIMIT}`)).toArray();
+      `SELECT * FROM '${src}' ${where} LIMIT ${LIMIT}`)).toArray();
     const ms = Math.round(performance.now() - t0);
     status.textContent =
       `${total.toLocaleString()} 件（${ms} ms）` +
